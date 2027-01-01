@@ -70,6 +70,7 @@ WORKFLOW_WIKI_URL = (
 RDPWRAP_RELEASES_URL = "https://github.com/stascorp/rdpwrap/releases"
 RDPWRAP_INI_UPSTREAM_URL = "https://github.com/sebaxakerhtc/rdpwrap.ini/blob/master/rdpwrap.ini"
 OFFSET_FINDER_UPSTREAM_URL = "https://github.com/llccd/RDPWrapOffsetFinder"
+SIMPLEREMOTE_RELEASES_URL = "https://github.com/beckzhu/SimpleRemote/releases"
 
 TERMINAL_SERVER_KEY = r"SYSTEM\CurrentControlSet\Control\Terminal Server"
 TERMINAL_POLICY_KEY = r"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services"
@@ -79,6 +80,11 @@ SID_ADMINISTRATORS = "S-1-5-32-544"
 
 DEFAULT_LOOPBACK_IP = "127.0.0.2"
 DEFAULT_MAX_CONNECTIONS = 999999
+DEFAULT_SIMPLEREMOTE_PATH = Path.home() / "Desktop" / "SimpleRemote.exe"
+
+RDP_CHANNEL_MSTSC = "mstsc"
+RDP_CHANNEL_SIMPLEREMOTE = "simpleremote"
+VALID_RDP_CHANNELS = (RDP_CHANNEL_MSTSC, RDP_CHANNEL_SIMPLEREMOTE)
 
 # Win32 NetAPI flags
 FILTER_NORMAL_ACCOUNT = 0x0002
@@ -191,6 +197,8 @@ class WorkflowSnapshot:
     loopback_target: str
     env: "EnvSnapshot"
     steps: list[WorkflowStepStatus]
+    rdp_channel: str = RDP_CHANNEL_MSTSC
+    simpleremote_path: Path = dataclasses.field(default_factory=lambda: DEFAULT_SIMPLEREMOTE_PATH)
 
 
 # ============================================================================
@@ -825,6 +833,8 @@ def build_workflow_steps(
     env: "EnvSnapshot",
     sessions: list[RdpSessionInfo],
     loopback_target: str = DEFAULT_LOOPBACK_IP,
+    rdp_channel: str = RDP_CHANNEL_MSTSC,
+    simpleremote_path: Path = DEFAULT_SIMPLEREMOTE_PATH,
 ) -> list[WorkflowStepStatus]:
     """根据各项实时探测数据生成 7 个有序环节的「已完成 / 未完成」状态。"""
     acct = _find_account(accounts, target_account)
@@ -1098,9 +1108,12 @@ def build_workflow_steps(
         )
     )
 
-    # ---- 步骤 7: 连接本地远程桌面（127.0.0.2） ----
+    # ---- 步骤 7: 连接本地远程桌面（127.0.0.2，支持 mstsc / SimpleRemote 双渠道） ----
     valid_ip, ip_msg = validate_loopback_address(loopback_target)
     prereqs_done = all(st.completed for st in steps)
+    channel = rdp_channel if rdp_channel in VALID_RDP_CHANNELS else RDP_CHANNEL_MSTSC
+    sr_exists = simpleremote_path.exists() and simpleremote_path.is_file()
+    channel_label = "SimpleRemote" if channel == RDP_CHANNEL_SIMPLEREMOTE else "Windows 远程桌面 (mstsc)"
 
     target_sessions = []
     if acct is not None:
@@ -1122,27 +1135,45 @@ def build_workflow_steps(
             f"(Session {sess.session_id}, {sess.station_name})"
         )
         s7_details = [
-            "提示：启动挂机/自动化脚本后，远程桌面窗口可以最小化，但请勿关闭/断开连接。"
+            f"当前选定连接渠道：{channel_label}",
+            "提示：启动挂机/自动化脚本后，远程桌面窗口可以最小化，但请勿关闭/断开连接。",
         ]
+        s7_can_auto = False
+        s7_auto_lbl = "已连接"
+        s7_manual_lbl = "打开 SimpleRemote" if channel == RDP_CHANNEL_SIMPLEREMOTE else "打开远程桌面客户端"
     else:
         s7_done = False
         s7_label = "待手动连接" if prereqs_done else "未完成"
         s7_details = [
-            f"目标连接地址：{loopback_target}（{ip_msg}）",
+            f"连接渠道：{channel_label} | 目标地址：{loopback_target}（{ip_msg}）",
+            f"SimpleRemote 路径：{simpleremote_path}（{'已就绪' if sr_exists else '未找到，可一键下载依赖'}）",
             "说明：输入多开账户密码登录、以及在远程桌面中通过文件资源管理器启动目标游戏/脚本需用户手动操作。",
             "重要提醒：启动脚本后可最小化远程桌面窗口，但不要断开连接，否则脚本可能无法正常运行！",
         ]
-        if disconn_target_sess:
-            sess = disconn_target_sess[0]
-            s7_summary = (
-                f"检测到 {acct.name} 的远程会话 (Session {sess.session_id}) 已断开，请重新连接 {loopback_target}"  # type: ignore[union-attr]
-            )
-        elif prereqs_done and valid_ip:
-            s7_summary = f"前置 6 步已全部完成，可一键拉起远程桌面连接 {loopback_target}（手动输入密码登录）"
-        elif not valid_ip:
-            s7_summary = ip_msg
+        if channel == RDP_CHANNEL_SIMPLEREMOTE and not sr_exists:
+            s7_summary = f"未找到 SimpleRemote ({simpleremote_path})，请先一键下载依赖或切换至 mstsc 渠道"
+            s7_can_auto = False
+            s7_auto_lbl = "缺少 SimpleRemote"
+            s7_manual_lbl = "打开下载页"
         else:
-            s7_summary = "请先完成前置步骤，再拉起本地远程桌面连接（勿使用 127.0.0.1）"
+            s7_can_auto = valid_ip
+            s7_auto_lbl = (
+                "用 SimpleRemote 启动"
+                if channel == RDP_CHANNEL_SIMPLEREMOTE
+                else f"用 mstsc 连接 {loopback_target}"
+            )
+            s7_manual_lbl = "打开 mstsc 客户端" if channel == RDP_CHANNEL_SIMPLEREMOTE else "打开 SimpleRemote"
+            if disconn_target_sess:
+                sess = disconn_target_sess[0]
+                s7_summary = (
+                    f"检测到 {acct.name} 的远程会话 (Session {sess.session_id}) 已断开，可通过 {channel_label} 重新连接 {loopback_target}"  # type: ignore[union-attr]
+                )
+            elif prereqs_done and valid_ip:
+                s7_summary = f"前置 6 步已全部完成，可通过 {channel_label} 启动本地远程连接 {loopback_target}"
+            elif not valid_ip:
+                s7_summary = ip_msg
+            else:
+                s7_summary = f"请先完成前置步骤，再通过 {channel_label} 拉起本地远程连接（勿使用 127.0.0.1）"
 
     steps.append(
         WorkflowStepStatus(
@@ -1154,9 +1185,9 @@ def build_workflow_steps(
             execution_mode="manual_page",
             summary=s7_summary,
             details=s7_details,
-            can_auto_fix=(not s7_done and valid_ip),
-            auto_action_label="已连接" if s7_done else f"启动 {loopback_target} 连接",
-            manual_action_label="打开远程桌面客户端",
+            can_auto_fix=s7_can_auto,
+            auto_action_label=s7_auto_lbl,
+            manual_action_label=s7_manual_lbl,
         )
     )
 
@@ -1167,6 +1198,8 @@ def collect_workflow_snapshot(
     env: "EnvSnapshot",
     target_account: Optional[str] = None,
     loopback_target: str = DEFAULT_LOOPBACK_IP,
+    rdp_channel: str = RDP_CHANNEL_MSTSC,
+    simpleremote_path: Path = DEFAULT_SIMPLEREMOTE_PATH,
 ) -> WorkflowSnapshot:
     accounts, rdp_group_name, admin_group_name, max_age_sec = list_local_accounts()
     chosen_account = target_account.strip() if target_account and target_account.strip() else None
@@ -1179,6 +1212,7 @@ def collect_workflow_snapshot(
 
     gp = query_group_policy_status()
     sessions = enumerate_rdp_sessions()
+    channel = rdp_channel if rdp_channel in VALID_RDP_CHANNELS else RDP_CHANNEL_MSTSC
     steps = build_workflow_steps(
         accounts=accounts,
         target_account=chosen_account,
@@ -1188,6 +1222,8 @@ def collect_workflow_snapshot(
         env=env,
         sessions=sessions,
         loopback_target=loopback_target,
+        rdp_channel=channel,
+        simpleremote_path=simpleremote_path,
     )
     return WorkflowSnapshot(
         current_user=get_current_username(),
@@ -1201,6 +1237,8 @@ def collect_workflow_snapshot(
         loopback_target=loopback_target,
         env=env,
         steps=steps,
+        rdp_channel=channel,
+        simpleremote_path=simpleremote_path,
     )
 
 
@@ -1528,6 +1566,66 @@ def launch_local_rdp_connection(
     return rdp_file
 
 
+def launch_simpleremote(
+    simpleremote_path: Path = DEFAULT_SIMPLEREMOTE_PATH,
+    loopback_target: str = DEFAULT_LOOPBACK_IP,
+    username: Optional[str] = None,
+    log: Optional[LogFn] = None,
+) -> Path:
+    """
+    步骤 7（SimpleRemote 渠道）：启动 SimpleRemote.exe，并在日志中给出本地回环连接参数指引。
+    """
+    _log = log or (lambda _m: None)
+    ok, msg = validate_loopback_address(loopback_target)
+    if not ok:
+        raise ValueError(msg)
+
+    exe_path = Path(simpleremote_path)
+    if not exe_path.exists() or not exe_path.is_file():
+        raise FileNotFoundError(
+            f"未找到 SimpleRemote 程序: {exe_path}。\n"
+            "可通过「依赖管理 → 一键下载依赖」自动获取，或手动检查路径配置。"
+        )
+
+    host = loopback_target.split(":", 1)[0]
+    port = int(loopback_target.split(":", 1)[1]) if ":" in loopback_target else 3389
+    if not _is_loopback_port_open(host, port):
+        _log(f"[SimpleRemote] 警告：检测到 {host}:{port} 当前未监听，连接可能失败；仍将启动 SimpleRemote。")
+
+    _log(f"[SimpleRemote] 启动程序: \"{exe_path}\"")
+    _log(
+        f"[SimpleRemote] 建议在 SimpleRemote 中连接：协议=RDP, 地址={host}, 端口={port}, "
+        f"用户名=.\\{username.strip() if username and username.strip() else '<多开账户名>'}"
+    )
+    _log("[SimpleRemote] 提示：启动脚本后可最小化窗口，但请勿断开远程桌面连接。")
+    subprocess.Popen([str(exe_path)], cwd=str(exe_path.parent))
+    return exe_path
+
+
+def launch_local_rdp_by_channel(
+    channel: str = RDP_CHANNEL_MSTSC,
+    loopback_target: str = DEFAULT_LOOPBACK_IP,
+    username: Optional[str] = None,
+    simpleremote_path: Path = DEFAULT_SIMPLEREMOTE_PATH,
+    log: Optional[LogFn] = None,
+) -> Path:
+    """按指定连接渠道（mstsc / simpleremote）启动本地远程桌面连接。"""
+    if channel == RDP_CHANNEL_SIMPLEREMOTE:
+        return launch_simpleremote(
+            simpleremote_path=simpleremote_path,
+            loopback_target=loopback_target,
+            username=username,
+            log=log,
+        )
+    if channel == RDP_CHANNEL_MSTSC:
+        return launch_local_rdp_connection(
+            loopback_target=loopback_target,
+            username=username,
+            log=log,
+        )
+    raise ValueError(f"不支持的连接渠道: {channel!r}（仅支持 {VALID_RDP_CHANNELS}）")
+
+
 # ============================================================================
 # 快捷打开页面 / 工具（优先级 2：无法纯命令完成或需手动确认时的快捷入口）
 # ============================================================================
@@ -1622,7 +1720,18 @@ def open_mstsc_client(log: LogFn) -> None:
     subprocess.Popen(["mstsc.exe"])
 
 
-def open_step_manual_page(step_id: str, rdpwrap_dir: Path, offset_finder_dir: Path, log: LogFn) -> None:
+def open_simpleremote_download_page(log: LogFn) -> None:
+    _open_url(SIMPLEREMOTE_RELEASES_URL, log)
+
+
+def open_step_manual_page(
+    step_id: str,
+    rdpwrap_dir: Path,
+    offset_finder_dir: Path,
+    log: LogFn,
+    rdp_channel: str = RDP_CHANNEL_MSTSC,
+    simpleremote_path: Path = DEFAULT_SIMPLEREMOTE_PATH,
+) -> None:
     """按步骤 ID 快捷打开对应的系统设置页、MMC 管理单元、本地工具或上游下载页。"""
     if step_id == "account":
         open_local_users_page(log)
@@ -1637,6 +1746,15 @@ def open_step_manual_page(step_id: str, rdpwrap_dir: Path, offset_finder_dir: Pa
     elif step_id == "rdpwrap_ini":
         open_ini_manual_page(rdpwrap_dir, offset_finder_dir, log)
     elif step_id == "connect_local_rdp":
-        open_mstsc_client(log)
+        if rdp_channel == RDP_CHANNEL_SIMPLEREMOTE:
+            if not (simpleremote_path.exists() and simpleremote_path.is_file()):
+                open_simpleremote_download_page(log)
+            else:
+                open_mstsc_client(log)
+        else:
+            if simpleremote_path.exists() and simpleremote_path.is_file():
+                launch_simpleremote(simpleremote_path=simpleremote_path, log=log)
+            else:
+                open_mstsc_client(log)
     else:
         _open_url(WORKFLOW_WIKI_URL, log)
