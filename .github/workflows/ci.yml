@@ -45,3 +45,4 @@ jobs:
             exit $LASTEXITCODE
           }
           Write-Host ("OK: --workflow-check exited cleanly with code " + $LASTEXITCODE)
+          exit 0
