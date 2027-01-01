@@ -1,0 +1,35 @@
+# Python cache & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# Third-party binaries, symbols & runtime configs (never bundle or commit)
+*.exe
+*.dll
+*.sys
+*.pdb
+*.ini
+sym/
+
+# Local logs, backups & one-off recovery scripts
+*.log
+*.bak
+*.bak.*
+*.reg
+backup_superrdp/
+restore_native_rdp.ps1
+
+# Local IDE / workspace metadata
+.alma-snapshots/
+.alma/
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+Desktop.ini
