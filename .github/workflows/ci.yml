@@ -30,13 +30,13 @@ jobs:
 
       - name: Syntax check (py_compile)
         shell: pwsh
-        run: python -m py_compile rdp_wrapper_manager.py multi_rdp_workflow.py tests/test_rdpfix.py
+        run: python -m py_compile rdp_wrapper_manager.py multi_rdp_workflow.py dependency_manager.py tests/test_rdpfix.py
 
       - name: Run unit test suite
         shell: pwsh
         run: python -m unittest discover -s tests -v
 
-      - name: Smoke test Win32 workflow check
+      - name: Smoke test Win32 workflow & dependency check
         shell: pwsh
         run: |
           python rdp_wrapper_manager.py --workflow-check
@@ -45,4 +45,10 @@ jobs:
             exit $LASTEXITCODE
           }
           Write-Host ("OK: --workflow-check exited cleanly with code " + $LASTEXITCODE)
+          python rdp_wrapper_manager.py --deps-check
+          if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 2) {
+            Write-Error ("Unexpected exit code from --deps-check: " + $LASTEXITCODE)
+            exit $LASTEXITCODE
+          }
+          Write-Host ("OK: --deps-check exited cleanly with code " + $LASTEXITCODE)
           exit 0

@@ -7,11 +7,14 @@
 from __future__ import annotations
 
 import datetime
+import io
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
+import dependency_manager as deps
 import multi_rdp_workflow as wf
 import rdp_wrapper_manager as mgr
 
@@ -316,6 +319,140 @@ class TestWorkflowStateMachineAndIdempotency(unittest.TestCase):
                 m_inst.assert_not_called()
                 m_patch.assert_not_called()
                 self.assertEqual(sum(1 for ln in logs if "[跳过]" in ln), 6)
+
+
+class TestSimpleRemoteChannel(unittest.TestCase):
+    def test_launch_simpleremote_executes_popen_with_exe_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sr_exe = Path(td) / "SimpleRemote.exe"
+            sr_exe.write_bytes(b"MZ")
+            logs: list[str] = []
+            with (
+                mock.patch.object(wf, "_is_loopback_port_open", return_value=True),
+                mock.patch.object(wf.subprocess, "Popen") as m_popen,
+            ):
+                launched = wf.launch_local_rdp_by_channel(
+                    channel=wf.RDP_CHANNEL_SIMPLEREMOTE,
+                    loopback_target="127.0.0.2",
+                    username="rdp_worker",
+                    simpleremote_path=sr_exe,
+                    log=logs.append,
+                )
+                self.assertEqual(launched, sr_exe)
+                m_popen.assert_called_once_with([str(sr_exe)], cwd=str(sr_exe.parent))
+                self.assertTrue(any("127.0.0.2" in ln for ln in logs))
+
+    def test_launch_simpleremote_rejects_missing_exe_and_127_0_0_1(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            missing = Path(td) / "SimpleRemote.exe"
+            with self.assertRaises(FileNotFoundError):
+                wf.launch_simpleremote(simpleremote_path=missing, loopback_target="127.0.0.2")
+            missing.write_bytes(b"MZ")
+            with self.assertRaises(ValueError):
+                wf.launch_simpleremote(simpleremote_path=missing, loopback_target="127.0.0.1")
+
+
+class TestDependencyManager(unittest.TestCase):
+    def test_validate_download_url_and_mirror(self) -> None:
+        self.assertTrue(
+            deps.validate_download_url("https://github.com/stascorp/rdpwrap/releases/download/v1.6.2/RDPWrap-v1.6.2.zip")[0]
+        )
+        self.assertFalse(
+            deps.validate_download_url("http://github.com/stascorp/rdpwrap/releases/download/v1.6.2/RDPWrap-v1.6.2.zip")[0]
+        )
+        self.assertFalse(deps.validate_download_url("https://evil.example.com/a.zip")[0])
+
+        mirrored = deps.apply_mirror_prefix(
+            "https://github.com/stascorp/rdpwrap/releases/download/v1.6.2/RDPWrap-v1.6.2.zip",
+            "https://mirror.example.org",
+        )
+        self.assertTrue(mirrored.startswith("https://mirror.example.org/https://github.com/"))
+        self.assertTrue(deps.validate_download_url(mirrored, mirror_prefix="https://mirror.example.org")[0])
+
+    def test_validate_and_normalize_ini_payload(self) -> None:
+        self.assertFalse(deps.validate_ini_payload(b"<html>404 Not Found</html>")[0])
+        valid_ini = ("[Main]\nUpdated=2027-01-01\n\n[PatchCodes]\nnop=90\n" + "; pad\n" * 100).encode("utf-8")
+        self.assertTrue(deps.validate_ini_payload(valid_ini)[0])
+        norm = deps.normalize_ini_bytes(b"\xef\xbb\xbf" + valid_ini)
+        self.assertFalse(norm.startswith(b"\xef\xbb\xbf"))
+        self.assertTrue(norm.endswith(b"\r\n\r\n"))
+
+    def test_safe_extract_zip_strip_prefix_single_file_and_zipslip(self) -> None:
+        # 1. OffsetFinder 64bit/ strip_prefix
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("32bit/RDPWrapOffsetFinder.exe", b"x86")
+            zf.writestr("64bit/RDPWrapOffsetFinder.exe", b"x64")
+            zf.writestr("64bit/Zydis.dll", b"zydis")
+        with tempfile.TemporaryDirectory() as td:
+            files = deps.safe_extract_zip(buf.getvalue(), Path(td), strip_prefix="64bit/")
+            self.assertEqual(set(files), {"RDPWrapOffsetFinder.exe", "Zydis.dll"})
+            self.assertEqual((Path(td) / "RDPWrapOffsetFinder.exe").read_bytes(), b"x64")
+
+        # 2. SimpleRemote single_file_dest
+        buf2 = io.BytesIO()
+        with zipfile.ZipFile(buf2, "w") as zf:
+            zf.writestr("SimpleRemote.exe", b"SR_BIN")
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "CustomSimpleRemote.exe"
+            files2 = deps.safe_extract_zip(
+                buf2.getvalue(), Path(td), only_filenames={"simpleremote.exe"}, single_file_dest=dest
+            )
+            self.assertEqual(files2, ["CustomSimpleRemote.exe"])
+            self.assertEqual(dest.read_bytes(), b"SR_BIN")
+
+        # 3. Zip-Slip rejection
+        bad = io.BytesIO()
+        with zipfile.ZipFile(bad, "w") as zf:
+            zf.writestr("../escape.exe", b"bad")
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(ValueError):
+                deps.safe_extract_zip(bad.getvalue(), Path(td))
+
+    def test_download_missing_dependencies_skips_ready_and_downloads_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rw_dir = Path(td) / "rdpwrap"
+            of_dir = Path(td) / "offset"
+            sr_exe = Path(td) / "SimpleRemote.exe"
+            rw_dir.mkdir()
+            (rw_dir / "RDPWInst.exe").write_bytes(b"READY")
+            (rw_dir / "rdpwrap.ini").write_bytes(b"[Main]\r\n[PatchCodes]\r\n" + b"x" * 600)
+
+            of_zip = io.BytesIO()
+            with zipfile.ZipFile(of_zip, "w") as zf:
+                zf.writestr("64bit/RDPWrapOffsetFinder.exe", b"OF64")
+                zf.writestr("64bit/Zydis.dll", b"ZYDIS")
+
+            sr_zip = io.BytesIO()
+            with zipfile.ZipFile(sr_zip, "w") as zf:
+                zf.writestr("SimpleRemote.exe", b"SR64")
+
+            def fake_dl(candidates, _mirror, _timeout, _log):
+                u = candidates[0]
+                if "OffsetFinder" in u:
+                    return of_zip.getvalue(), "a" * 64, u
+                if "SimpleRemote" in u:
+                    return sr_zip.getvalue(), "b" * 64, u
+                raise AssertionError(f"Unexpected download for ready dep: {u}")
+
+            with (
+                mock.patch.object(deps, "resolve_candidate_urls", side_effect=lambda spec, **kw: list(spec.fallback_urls)),
+                mock.patch.object(deps, "_download_from_candidates", side_effect=fake_dl),
+            ):
+                results = deps.download_missing_dependencies(
+                    rdpwrap_dir=rw_dir,
+                    offset_finder_dir=of_dir,
+                    simpleremote_path=sr_exe,
+                    include_optional=True,
+                    force=False,
+                )
+            actions = {r.dep_id: r.action for r in results}
+            self.assertEqual(actions["rdpwrap"], "skipped")
+            self.assertEqual(actions["rdpwrap_ini"], "skipped")
+            self.assertEqual(actions["offset_finder"], "downloaded")
+            self.assertEqual(actions["simpleremote"], "downloaded")
+            self.assertTrue((of_dir / "RDPWrapOffsetFinder.exe").exists())
+            self.assertTrue(sr_exe.exists())
 
 
 if __name__ == "__main__":
