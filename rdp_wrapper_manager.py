@@ -2126,6 +2126,13 @@ class RDPWrapperManagerApp(tk.Tk):
 # ============================================================================
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
     parser = argparse.ArgumentParser(description="RDPFix — 多用户本地远程桌面向导与 RDP Wrapper 管理工具")
     parser.add_argument("--rdpwrap-dir", type=Path, default=DEFAULT_RDPWRAP_DIR)
     parser.add_argument("--offset-finder-dir", type=Path, default=DEFAULT_OFFSET_FINDER_DIR)
