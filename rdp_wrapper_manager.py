@@ -51,6 +51,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 from typing import Callable, Optional
 
+import dependency_manager as deps
 import multi_rdp_workflow as wf
 
 if sys.platform == "win32":
@@ -66,6 +67,7 @@ else:
 DEFAULT_RDPWRAP_DIR = Path(r"C:\Program Files\RDP Wrapper")
 DEFAULT_OFFSET_FINDER_DIR = Path.home() / "Desktop" / "RDPWrapOffsetFinder-1.0_64bit"
 DEFAULT_TERMSRV_PATH = Path(r"C:\Windows\System32\termsrv.dll")
+DEFAULT_SIMPLEREMOTE_PATH = wf.DEFAULT_SIMPLEREMOTE_PATH
 ISSUE_REFERENCE_URL = "https://github.com/anhkgg/SuperRDP/issues/418"
 
 TERMSERVICE_PARAMS_KEY = r"SYSTEM\CurrentControlSet\Services\TermService\Parameters"
@@ -1003,6 +1005,8 @@ def execute_workflow_step_command(
     single_session_mode: int,
     log: LogFn,
     open_page_on_fallback: bool = True,
+    rdp_channel: str = wf.RDP_CHANNEL_MSTSC,
+    simpleremote_path: Path = DEFAULT_SIMPLEREMOTE_PATH,
 ) -> bool:
     """
     按「优先命令执行；无法命令完成时再快捷打开对应页面」原则执行单个流程环节。
@@ -1014,6 +1018,8 @@ def execute_workflow_step_command(
         env=env,
         target_account=target_account,
         loopback_target=loopback_target,
+        rdp_channel=rdp_channel,
+        simpleremote_path=simpleremote_path,
     )
     step = next((s for s in snap.steps if s.step_id == step_id), None)
     if step is None:
@@ -1075,7 +1081,13 @@ def execute_workflow_step_command(
         return True
 
     if step_id == "connect_local_rdp":
-        wf.launch_local_rdp_connection(loopback_target=loopback_target, username=acct, log=log)
+        wf.launch_local_rdp_by_channel(
+            channel=rdp_channel,
+            loopback_target=loopback_target,
+            username=acct,
+            simpleremote_path=simpleremote_path,
+            log=log,
+        )
         return True
 
     return False
@@ -1091,6 +1103,8 @@ def run_incomplete_workflow_steps(
     log: LogFn,
     include_launch_rdp: bool = False,
     open_page_on_fallback: bool = True,
+    rdp_channel: str = wf.RDP_CHANNEL_MSTSC,
+    simpleremote_path: Path = DEFAULT_SIMPLEREMOTE_PATH,
 ) -> wf.WorkflowSnapshot:
     """
     顺序遍历流程步骤 1..6（可选含步骤 7）：
@@ -1120,6 +1134,8 @@ def run_incomplete_workflow_steps(
             single_session_mode=single_session_mode,
             log=log,
             open_page_on_fallback=open_page_on_fallback,
+            rdp_channel=rdp_channel,
+            simpleremote_path=simpleremote_path,
         )
         if not ok and sid == "account":
             log("[流程] 步骤 1（多开账户）尚未完成，已暂停后续依赖账户的步骤；请创建账户后重试。")
@@ -1130,16 +1146,21 @@ def run_incomplete_workflow_steps(
         env=final_env,
         target_account=target_account,
         loopback_target=loopback_target,
+        rdp_channel=rdp_channel,
+        simpleremote_path=simpleremote_path,
     )
 
 
 def format_workflow_report(snap: wf.WorkflowSnapshot) -> str:
     """生成适合命令行输出的结构化全流程与密码过期检测报告。"""
+    ch_text = "SimpleRemote" if snap.rdp_channel == wf.RDP_CHANNEL_SIMPLEREMOTE else "Windows 远程桌面 (mstsc)"
     lines = [
         f"64位 Windows     : {snap.env.is_64bit_windows}",
         f"管理员权限       : {snap.env.is_admin}",
         f"当前登录用户     : {snap.current_user}",
         f"目标多开账户     : {snap.target_account or '（未检测到）'}",
+        f"连接渠道         : {ch_text}",
+        f"SimpleRemote路径 : {snap.simpleremote_path} ({'存在' if snap.simpleremote_path.exists() else '未找到'})",
         f"本地回环地址     : {snap.loopback_target}",
         f"系统最大密码期限 : {'永不过期' if snap.max_password_age_days is None else f'{snap.max_password_age_days} 天'}",
     ]
@@ -1302,23 +1323,34 @@ class RDPWrapperManagerApp(tk.Tk):
         initial_account: Optional[str] = None,
         initial_loopback: str = wf.DEFAULT_LOOPBACK_IP,
         single_session_mode: int = 1,
+        rdp_channel: str = wf.RDP_CHANNEL_MSTSC,
+        simpleremote_path: Path = DEFAULT_SIMPLEREMOTE_PATH,
     ) -> None:
         super().__init__()
         self.title("RDPFix — 多用户远程桌面向导 & RDP Wrapper 管理工具")
-        self.geometry("1040x790")
-        self.minsize(920, 680)
+        self.geometry("1080x820")
+        self.minsize(960, 700)
 
         self.rdpwrap_dir_var = tk.StringVar(value=str(rdpwrap_dir))
         self.offset_dir_var = tk.StringVar(value=str(offset_finder_dir))
         self.termsrv_var = tk.StringVar(value=str(termsrv_path))
+        self.simpleremote_path_var = tk.StringVar(value=str(simpleremote_path))
 
         self.target_account_var = tk.StringVar(value=initial_account or "")
         self.loopback_var = tk.StringVar(value=initial_loopback or wf.DEFAULT_LOOPBACK_IP)
+        self.rdp_channel_var = tk.StringVar(
+            value="SimpleRemote（外部多标签客户端）"
+            if rdp_channel == wf.RDP_CHANNEL_SIMPLEREMOTE
+            else "Windows 远程桌面 (mstsc)"
+        )
         self.single_session_var = tk.StringVar(
             value="1 - 已启用（单用户单会话，教程推荐）"
             if single_session_mode == 1
             else "0 - 已禁用（允许同账号多会话）"
         )
+        self.mirror_prefix_var = tk.StringVar(value="")
+        self.include_optional_deps_var = tk.BooleanVar(value=True)
+        self.deps_summary_var = tk.StringVar(value="依赖状态检测中...")
         self.pwd_banner_var = tk.StringVar(value="正在检测多开账户密码过期状态...")
         self.workflow_progress_var = tk.StringVar(value="流程检测中...")
 
@@ -1332,8 +1364,10 @@ class RDPWrapperManagerApp(tk.Tk):
         self._busy = False
         self._action_buttons: list[ttk.Button] = []
         self._step_widgets: dict[str, dict[str, object]] = {}
+        self._dep_widgets: dict[str, dict[str, object]] = {}
         self._account_display_to_name: dict[str, str] = {}
         self._last_wf_snapshot: Optional[wf.WorkflowSnapshot] = None
+        self._last_dep_statuses: list[deps.DependencyStatus] = []
         self._log_file = Path(__file__).resolve().with_name("rdp_wrapper_manager.log")
 
         self._build_ui()
@@ -1354,7 +1388,7 @@ class RDPWrapperManagerApp(tk.Tk):
             top_warn.pack(fill=tk.X, pady=(0, 6))
             ttk.Label(
                 top_warn,
-                text="当前为普通用户权限（可完整检测所有流程状态与密码过期；执行命令修改需管理员权限）",
+                text="当前为普通用户权限（可完整检测所有流程状态与密码过期；执行命令修改或写入 Program Files 需管理员权限）",
                 foreground="#B54708",
             ).pack(side=tk.LEFT)
             ttk.Button(top_warn, text="以管理员身份重启", command=self._on_elevate).pack(side=tk.RIGHT)
@@ -1364,11 +1398,14 @@ class RDPWrapperManagerApp(tk.Tk):
         notebook.pack(fill=tk.BOTH, expand=False, pady=(0, 8))
 
         wf_tab = ttk.Frame(notebook, padding=10)
+        deps_tab = ttk.Frame(notebook, padding=10)
         adv_tab = ttk.Frame(notebook, padding=10)
         notebook.add(wf_tab, text="多用户远程桌面全流程向导")
+        notebook.add(deps_tab, text="一键下载依赖")
         notebook.add(adv_tab, text="RDP Wrapper 高级管理")
 
         self._build_workflow_tab(wf_tab)
+        self._build_dependencies_tab(deps_tab)
         self._build_advanced_tab(adv_tab)
 
         # 底部共享执行日志区
@@ -1378,7 +1415,7 @@ class RDPWrapperManagerApp(tk.Tk):
         self.log_text = scrolledtext.ScrolledText(
             log_frame,
             wrap=tk.WORD,
-            height=11,
+            height=10,
             font=("Consolas", 9),
             state=tk.DISABLED,
         )
@@ -1399,11 +1436,11 @@ class RDPWrapperManagerApp(tk.Tk):
         ttk.Button(bottom, text="清空日志", command=self._clear_log).pack(side=tk.RIGHT)
 
     def _build_workflow_tab(self, parent: ttk.Frame) -> None:
-        # 1. 目标账户、回环地址与全局操作区
+        # 1. 目标账户、连接渠道、回环地址与全局操作区
         cfg = ttk.LabelFrame(parent, text="多开账户与连接配置（优先命令执行，无法命令完成时快捷打开页面）", padding=8)
         cfg.pack(fill=tk.X, pady=(0, 8))
         cfg.columnconfigure(1, weight=1)
-        cfg.columnconfigure(5, weight=1)
+        cfg.columnconfigure(4, weight=1)
 
         ttk.Label(cfg, text="多开目标账户：").grid(row=0, column=0, sticky=tk.W, pady=3)
         self.account_combo = ttk.Combobox(cfg, textvariable=self.target_account_var, state="readonly", width=34)
@@ -1413,15 +1450,31 @@ class RDPWrapperManagerApp(tk.Tk):
         btn_new_acct = ttk.Button(cfg, text="新建多开账户", command=self._on_create_account)
         btn_new_acct.grid(row=0, column=3, padx=3, pady=3)
         btn_reset_pw = ttk.Button(cfg, text="重置密码", command=self._on_reset_password)
-        btn_reset_pw.grid(row=0, column=4, padx=3, pady=3)
-        self._action_buttons.extend([btn_new_acct, btn_reset_pw])
+        btn_reset_pw.grid(row=0, column=4, sticky=tk.W, padx=3, pady=3)
+        btn_launch_sr = ttk.Button(cfg, text="用 SimpleRemote 启动", command=self._on_launch_simpleremote_direct)
+        btn_launch_sr.grid(row=0, column=5, sticky=tk.E, padx=(6, 0), pady=3)
+        self._action_buttons.extend([btn_new_acct, btn_reset_pw, btn_launch_sr])
 
         ttk.Label(cfg, text="本地回环地址：").grid(row=1, column=0, sticky=tk.W, pady=3)
-        lp_entry = ttk.Entry(cfg, textvariable=self.loopback_var, width=18)
+        lp_entry = ttk.Entry(cfg, textvariable=self.loopback_var, width=16)
         lp_entry.grid(row=1, column=1, sticky=tk.W, padx=(0, 8), pady=3)
         lp_entry.bind("<FocusOut>", lambda _e: self.refresh_status())
 
-        ttk.Label(cfg, text="单用户单会话策略：").grid(row=1, column=2, sticky=tk.E, padx=(6, 4), pady=3)
+        ttk.Label(cfg, text="连接渠道：").grid(row=1, column=2, sticky=tk.E, padx=(4, 4), pady=3)
+        self.channel_combo = ttk.Combobox(
+            cfg,
+            textvariable=self.rdp_channel_var,
+            state="readonly",
+            values=[
+                "Windows 远程桌面 (mstsc)",
+                "SimpleRemote（外部多标签客户端）",
+            ],
+            width=26,
+        )
+        self.channel_combo.grid(row=1, column=3, sticky=tk.EW, padx=(0, 8), pady=3)
+        self.channel_combo.bind("<<ComboboxSelected>>", lambda _e: self.refresh_status())
+
+        ttk.Label(cfg, text="单用户会话策略：").grid(row=1, column=4, sticky=tk.E, padx=(4, 4), pady=3)
         self.single_session_combo = ttk.Combobox(
             cfg,
             textvariable=self.single_session_var,
@@ -1430,9 +1483,9 @@ class RDPWrapperManagerApp(tk.Tk):
                 "1 - 已启用（单用户单会话，教程推荐）",
                 "0 - 已禁用（允许同账号多会话）",
             ],
-            width=34,
+            width=28,
         )
-        self.single_session_combo.grid(row=1, column=3, columnspan=3, sticky=tk.EW, pady=3)
+        self.single_session_combo.grid(row=1, column=5, sticky=tk.EW, pady=3)
 
         top_actions = ttk.Frame(cfg)
         top_actions.grid(row=2, column=0, columnspan=6, sticky=tk.EW, pady=(6, 0))
@@ -1456,7 +1509,7 @@ class RDPWrapperManagerApp(tk.Tk):
         pwd_frame.pack(fill=tk.X, pady=(0, 8))
         pwd_frame.columnconfigure(0, weight=1)
 
-        self.pwd_banner_label = ttk.Label(pwd_frame, textvariable=self.pwd_banner_var, anchor=tk.W, wraplength=760)
+        self.pwd_banner_label = ttk.Label(pwd_frame, textvariable=self.pwd_banner_var, anchor=tk.W, wraplength=800)
         self.pwd_banner_label.grid(row=0, column=0, sticky=tk.EW, padx=(0, 8))
         self.pwd_fix_btn = ttk.Button(
             pwd_frame,
@@ -1471,7 +1524,7 @@ class RDPWrapperManagerApp(tk.Tk):
         steps_frame.pack(fill=tk.BOTH, expand=True)
         steps_frame.columnconfigure(2, weight=1)
 
-        headers = [("步骤", 20), ("状态", 16), ("检测摘要", 0), ("命令执行（优先）", 16), ("手动页面（兜底）", 16)]
+        headers = [("步骤", 20), ("状态", 16), ("检测摘要", 0), ("命令执行（优先）", 18), ("备用/页面入口", 18)]
         for col, (h_text, w) in enumerate(headers):
             lbl = ttk.Label(steps_frame, text=h_text, font=("Microsoft YaHei UI", 9, "bold"))
             if w:
@@ -1502,7 +1555,7 @@ class RDPWrapperManagerApp(tk.Tk):
             auto_btn = ttk.Button(
                 steps_frame,
                 text="执行",
-                width=16,
+                width=18,
                 command=lambda s=sid: self._on_run_single_step(s),
             )
             auto_btn.grid(row=idx, column=3, padx=3, pady=2)
@@ -1510,7 +1563,7 @@ class RDPWrapperManagerApp(tk.Tk):
             manual_btn = ttk.Button(
                 steps_frame,
                 text="打开页面",
-                width=16,
+                width=18,
                 command=lambda s=sid: self._on_open_step_page(s),
             )
             manual_btn.grid(row=idx, column=4, padx=3, pady=2)
@@ -1524,6 +1577,111 @@ class RDPWrapperManagerApp(tk.Tk):
             }
             self._action_buttons.extend([auto_btn, manual_btn])
 
+    def _build_dependencies_tab(self, parent: ttk.Frame) -> None:
+        # 1. 下载配置与一键操作
+        top = ttk.LabelFrame(
+            parent,
+            text="一键下载外部依赖（运行时直连上游 GitHub 官方源按需拉取，不随 RDPFix 发行包打包第三方二进制）",
+            padding=8,
+        )
+        top.pack(fill=tk.X, pady=(0, 8))
+        top.columnconfigure(1, weight=1)
+
+        self._add_path_row(top, 0, "RDP Wrapper 目录：", self.rdpwrap_dir_var, is_dir=True)
+        self._add_path_row(top, 1, "OffsetFinder 目录：", self.offset_dir_var, is_dir=True)
+        self._add_path_row(
+            top,
+            2,
+            "SimpleRemote 路径：",
+            self.simpleremote_path_var,
+            is_dir=False,
+            filetypes=[("可执行文件", "*.exe"), ("所有文件", "*.*")],
+        )
+
+        ttk.Label(top, text="GitHub 镜像前缀(可选)：", width=20, anchor=tk.W).grid(row=3, column=0, sticky=tk.W, pady=2)
+        ttk.Entry(top, textvariable=self.mirror_prefix_var).grid(row=3, column=1, sticky=tk.EW, padx=(0, 6), pady=2)
+        ttk.Label(top, text="留空直连官方源", foreground="#666666").grid(row=3, column=2, sticky=tk.W, pady=2)
+
+        action_bar = ttk.Frame(top)
+        action_bar.grid(row=4, column=0, columnspan=3, sticky=tk.EW, pady=(6, 0))
+        ttk.Checkbutton(
+            action_bar,
+            text="包含可选依赖（最新社区 rdpwrap.ini、SimpleRemote）",
+            variable=self.include_optional_deps_var,
+        ).pack(side=tk.LEFT)
+        btn_dl_missing = ttk.Button(
+            action_bar,
+            text="一键下载缺失依赖（跳过已就绪）",
+            command=self._on_download_missing_deps,
+        )
+        btn_dl_missing.pack(side=tk.RIGHT, padx=(6, 0))
+        btn_recheck_deps = ttk.Button(action_bar, text="刷新依赖状态", command=self.refresh_status)
+        btn_recheck_deps.pack(side=tk.RIGHT)
+        self._action_buttons.extend([btn_dl_missing, btn_recheck_deps])
+
+        # 2. 依赖列表
+        tbl = ttk.LabelFrame(parent, text="外部依赖明细与来源校验（HTTPS 白名单 + Zip-Slip 防护 + SHA-256 记录）", padding=8)
+        tbl.pack(fill=tk.BOTH, expand=True)
+        tbl.columnconfigure(2, weight=1)
+
+        ttk.Label(tbl, textvariable=self.deps_summary_var, foreground="#1E40AF").grid(
+            row=0, column=0, columnspan=5, sticky=tk.W, pady=(0, 6)
+        )
+
+        headers = [("依赖组件", 24), ("状态", 12), ("检测详情与部署目标", 0), ("下载 / 更新", 14), ("官方上游", 12)]
+        for col, (h_text, w) in enumerate(headers):
+            lbl = ttk.Label(tbl, text=h_text, font=("Microsoft YaHei UI", 9, "bold"))
+            if w:
+                lbl.configure(width=w)
+            lbl.grid(row=1, column=col, sticky=tk.W, padx=4, pady=(0, 4))
+
+        for idx, dep_id in enumerate(deps.DEPENDENCY_ORDER, start=2):
+            spec = deps.DEPENDENCY_SPECS[dep_id]
+            req_tag = "必选" if spec.required else "可选"
+            ttk.Label(tbl, text=f"{spec.name} ({req_tag})", anchor=tk.W).grid(
+                row=idx, column=0, sticky=tk.W, padx=4, pady=4
+            )
+
+            st_var = tk.StringVar(value="检测中...")
+            st_lbl = ttk.Label(tbl, textvariable=st_var, width=12, anchor=tk.W)
+            st_lbl.grid(row=idx, column=1, sticky=tk.W, padx=4, pady=4)
+
+            sum_var = tk.StringVar(value=spec.description)
+            ttk.Label(tbl, textvariable=sum_var, anchor=tk.W, wraplength=430).grid(
+                row=idx, column=2, sticky=tk.EW, padx=4, pady=4
+            )
+
+            dl_btn = ttk.Button(
+                tbl,
+                text="下载",
+                width=14,
+                command=lambda d=dep_id: self._on_download_single_dep(d),
+            )
+            dl_btn.grid(row=idx, column=3, padx=3, pady=3)
+
+            open_btn = ttk.Button(
+                tbl,
+                text="打开官方页",
+                width=12,
+                command=lambda u=spec.homepage_url: webbrowser.open(u),
+            )
+            open_btn.grid(row=idx, column=4, padx=3, pady=3)
+
+            self._dep_widgets[dep_id] = {
+                "status_var": st_var,
+                "status_lbl": st_lbl,
+                "summary_var": sum_var,
+                "dl_btn": dl_btn,
+            }
+            self._action_buttons.extend([dl_btn, open_btn])
+
+        ttk.Label(
+            tbl,
+            text="说明：若下载 RDP Wrapper 时被安全软件误报拦截，或写入 Program Files 权限不足，请以管理员身份运行并检查 Windows Defender 记录。",
+            foreground="#666666",
+            wraplength=960,
+        ).grid(row=len(deps.DEPENDENCY_ORDER) + 2, column=0, columnspan=5, sticky=tk.W, pady=(8, 0))
+
     def _build_advanced_tab(self, parent: ttk.Frame) -> None:
         # 1. 路径配置区
         path_frame = ttk.LabelFrame(parent, text="工具与系统路径", padding=10)
@@ -1533,6 +1691,14 @@ class RDPWrapperManagerApp(tk.Tk):
         self._add_path_row(path_frame, 0, "RDP Wrapper 目录：", self.rdpwrap_dir_var, is_dir=True)
         self._add_path_row(path_frame, 1, "OffsetFinder 目录：", self.offset_dir_var, is_dir=True)
         self._add_path_row(path_frame, 2, "系统 termsrv.dll：", self.termsrv_var, is_dir=False)
+        self._add_path_row(
+            path_frame,
+            3,
+            "SimpleRemote 路径：",
+            self.simpleremote_path_var,
+            is_dir=False,
+            filetypes=[("可执行文件", "*.exe"), ("所有文件", "*.*")],
+        )
 
         # 2. 状态总览区
         status_frame = ttk.LabelFrame(parent, text="当前环境与检测状态", padding=10)
@@ -1581,9 +1747,15 @@ class RDPWrapperManagerApp(tk.Tk):
             btn_frame.columnconfigure(c, weight=1)
 
     def _add_path_row(
-        self, parent: ttk.LabelFrame, row: int, label: str, var: tk.StringVar, is_dir: bool
+        self,
+        parent: ttk.LabelFrame,
+        row: int,
+        label: str,
+        var: tk.StringVar,
+        is_dir: bool,
+        filetypes: Optional[list[tuple[str, str]]] = None,
     ) -> None:
-        ttk.Label(parent, text=label, width=18, anchor=tk.W).grid(row=row, column=0, sticky=tk.W, pady=2)
+        ttk.Label(parent, text=label, width=20, anchor=tk.W).grid(row=row, column=0, sticky=tk.W, pady=2)
         ttk.Entry(parent, textvariable=var).grid(row=row, column=1, sticky=tk.EW, padx=(0, 6), pady=2)
 
         def browse() -> None:
@@ -1592,7 +1764,7 @@ class RDPWrapperManagerApp(tk.Tk):
             else:
                 chosen = filedialog.askopenfilename(
                     initialdir=str(Path(var.get()).parent),
-                    filetypes=[("DLL 文件", "*.dll"), ("所有文件", "*.*")],
+                    filetypes=filetypes or [("DLL 文件", "*.dll"), ("所有文件", "*.*")],
                 )
             if chosen:
                 var.set(chosen)
@@ -1605,6 +1777,17 @@ class RDPWrapperManagerApp(tk.Tk):
         if not raw:
             return None
         return self._account_display_to_name.get(raw, raw)
+
+    def _get_selected_channel(self) -> str:
+        return (
+            wf.RDP_CHANNEL_SIMPLEREMOTE
+            if self.rdp_channel_var.get().strip().lower().startswith("simpleremote")
+            else wf.RDP_CHANNEL_MSTSC
+        )
+
+    def _get_simpleremote_path(self) -> Path:
+        raw = self.simpleremote_path_var.get().strip()
+        return Path(raw) if raw else DEFAULT_SIMPLEREMOTE_PATH
 
     def _get_single_session_mode(self) -> int:
         return 0 if self.single_session_var.get().strip().startswith("0") else 1
@@ -1725,6 +1908,8 @@ class RDPWrapperManagerApp(tk.Tk):
 
     def refresh_status(self) -> None:
         rdpwrap_dir, offset_dir, termsrv_path = self._get_paths()
+        sr_path = self._get_simpleremote_path()
+        channel = self._get_selected_channel()
         snap = collect_snapshot(rdpwrap_dir, offset_dir, termsrv_path)
         selected_acct = self._get_selected_account_name()
         loopback = self.loopback_var.get().strip() or wf.DEFAULT_LOOPBACK_IP
@@ -1732,8 +1917,34 @@ class RDPWrapperManagerApp(tk.Tk):
             env=snap,
             target_account=selected_acct,
             loopback_target=loopback,
+            rdp_channel=channel,
+            simpleremote_path=sr_path,
         )
         self._last_wf_snapshot = wf_snap
+
+        # 更新外部依赖状态面板
+        dep_statuses = deps.check_all_dependencies(rdpwrap_dir, offset_dir, sr_path)
+        self._last_dep_statuses = dep_statuses
+        req_total = sum(1 for d in dep_statuses if d.required)
+        req_ready = sum(1 for d in dep_statuses if d.required and d.ready)
+        all_ready = sum(1 for d in dep_statuses if d.ready)
+        self.deps_summary_var.set(
+            f"依赖就绪统计：必选 {req_ready}/{req_total} 已就绪，总计 {all_ready}/{len(dep_statuses)} 已就绪"
+        )
+        for ds in dep_statuses:
+            dw = self._dep_widgets.get(ds.dep_id)
+            if not dw:
+                continue
+            st_var: tk.StringVar = dw["status_var"]  # type: ignore[assignment]
+            st_lbl: ttk.Label = dw["status_lbl"]  # type: ignore[assignment]
+            sum_var: tk.StringVar = dw["summary_var"]  # type: ignore[assignment]
+            dl_btn: ttk.Button = dw["dl_btn"]  # type: ignore[assignment]
+            st_var.set("[已就绪]" if ds.ready else ("[缺失]" if ds.required else "[未下载]"))
+            st_lbl.configure(
+                foreground="#0B7A0B" if ds.ready else ("#C62828" if ds.required else "#B54708")
+            )
+            sum_var.set(f"{ds.summary}（{ds.license_note}）")
+            dl_btn.configure(text="重新下载/更新" if ds.ready else "立即下载")
 
         # 更新多开账户下拉框
         self._account_display_to_name.clear()
@@ -1897,10 +2108,112 @@ class RDPWrapperManagerApp(tk.Tk):
     def _on_open_step_page(self, step_id: str) -> None:
         rdpwrap_dir, offset_dir, _ = self._get_paths()
         try:
-            wf.open_step_manual_page(step_id, rdpwrap_dir, offset_dir, self.log)
+            wf.open_step_manual_page(
+                step_id,
+                rdpwrap_dir,
+                offset_dir,
+                self.log,
+                rdp_channel=self._get_selected_channel(),
+                simpleremote_path=self._get_simpleremote_path(),
+            )
         except Exception as exc:
             self.log(f"[错误] 打开对应页面失败：{exc}")
             messagebox.showerror("打开页面失败", str(exc))
+
+    def _on_launch_simpleremote_direct(self) -> None:
+        loopback = self.loopback_var.get().strip() or wf.DEFAULT_LOOPBACK_IP
+        ok, msg = wf.validate_loopback_address(loopback)
+        if not ok:
+            messagebox.showerror("回环地址无效", msg)
+            return
+        sr_path = self._get_simpleremote_path()
+        acct = self._get_selected_account_name()
+        if not sr_path.exists():
+            yes = messagebox.askyesno(
+                "未找到 SimpleRemote",
+                f"在以下路径未找到 SimpleRemote.exe：\n{sr_path}\n\n"
+                "是否立即通过「一键下载依赖」从 GitHub 上游自动下载？",
+            )
+            if yes:
+                self._on_download_single_dep("simpleremote")
+            return
+        try:
+            wf.launch_simpleremote(
+                simpleremote_path=sr_path,
+                loopback_target=loopback,
+                username=acct,
+                log=self.log,
+            )
+        except Exception as exc:
+            self.log(f"[错误] 启动 SimpleRemote 失败：{exc}")
+            messagebox.showerror("启动 SimpleRemote 失败", str(exc))
+
+    def _on_download_single_dep(self, dep_id: str) -> None:
+        rdpwrap_dir, offset_dir, _ = self._get_paths()
+        sr_path = self._get_simpleremote_path()
+        mirror = self.mirror_prefix_var.get().strip()
+        need_admin = dep_id in ("rdpwrap", "rdpwrap_ini") and "program files" in str(rdpwrap_dir).lower()
+        if need_admin and not self._require_admin_or_prompt(f"下载依赖至 {rdpwrap_dir}"):
+            return
+        existing = next((d for d in self._last_dep_statuses if d.dep_id == dep_id), None)
+        force = bool(existing and existing.ready)
+        if force and not messagebox.askyesno(
+            "确认重新下载/更新",
+            f"「{deps.DEPENDENCY_SPECS[dep_id].name}」当前已就绪。\n是否从上游重新下载并覆盖更新？",
+        ):
+            return
+
+        def task() -> None:
+            res = deps.download_dependency(
+                dep_id=dep_id,
+                rdpwrap_dir=rdpwrap_dir,
+                offset_finder_dir=offset_dir,
+                simpleremote_path=sr_path,
+                force=force,
+                mirror_prefix=mirror,
+                log=self.log,
+            )
+            self.log(f"[依赖下载] 完成：{res.name} ({res.action}) -> {res.target_path}")
+
+        self._run_in_worker(f"下载依赖 ({deps.DEPENDENCY_SPECS[dep_id].name})", task)
+
+    def _on_download_missing_deps(self) -> None:
+        rdpwrap_dir, offset_dir, _ = self._get_paths()
+        sr_path = self._get_simpleremote_path()
+        include_opt = self.include_optional_deps_var.get()
+        mirror = self.mirror_prefix_var.get().strip()
+
+        statuses = deps.check_all_dependencies(rdpwrap_dir, offset_dir, sr_path)
+        missing = [
+            s for s in statuses if (not s.ready) and (include_opt or s.required)
+        ]
+        if not missing:
+            self.log("[依赖下载] 所选范围的外部依赖均已就绪，无需重复下载。")
+            messagebox.showinfo("依赖已全部就绪", "当前所选外部依赖均已就绪，无需重复下载。")
+            return
+
+        need_admin = any(
+            s.dep_id in ("rdpwrap", "rdpwrap_ini") and "program files" in str(rdpwrap_dir).lower()
+            for s in missing
+        )
+        if need_admin and not self._require_admin_or_prompt("下载依赖至 Program Files"):
+            return
+
+        def task() -> None:
+            results = deps.download_missing_dependencies(
+                rdpwrap_dir=rdpwrap_dir,
+                offset_finder_dir=offset_dir,
+                simpleremote_path=sr_path,
+                include_optional=include_opt,
+                force=False,
+                mirror_prefix=mirror,
+                log=self.log,
+            )
+            dl_cnt = sum(1 for r in results if r.action in ("downloaded", "updated"))
+            skip_cnt = sum(1 for r in results if r.action == "skipped")
+            self.log(f"[依赖下载] 汇总：新下载 {dl_cnt} 项，跳过已就绪 {skip_cnt} 项。")
+
+        self._run_in_worker("一键下载缺失依赖", task)
 
     def _on_run_single_step(self, step_id: str) -> None:
         if step_id == "account":
@@ -1913,8 +2226,16 @@ class RDPWrapperManagerApp(tk.Tk):
                 messagebox.showerror("回环地址无效", msg)
                 return
             acct = self._get_selected_account_name()
+            channel = self._get_selected_channel()
+            sr_path = self._get_simpleremote_path()
             try:
-                wf.launch_local_rdp_connection(loopback_target=loopback, username=acct, log=self.log)
+                wf.launch_local_rdp_by_channel(
+                    channel=channel,
+                    loopback_target=loopback,
+                    username=acct,
+                    simpleremote_path=sr_path,
+                    log=self.log,
+                )
             except Exception as exc:
                 self.log(f"[错误] 启动远程桌面连接失败：{exc}")
                 messagebox.showerror("启动连接失败", str(exc))
@@ -1926,6 +2247,8 @@ class RDPWrapperManagerApp(tk.Tk):
         acct = self._get_selected_account_name()
         loopback = self.loopback_var.get().strip() or wf.DEFAULT_LOOPBACK_IP
         ss_mode = self._get_single_session_mode()
+        channel = self._get_selected_channel()
+        sr_path = self._get_simpleremote_path()
 
         def task() -> None:
             execute_workflow_step_command(
@@ -1938,6 +2261,8 @@ class RDPWrapperManagerApp(tk.Tk):
                 single_session_mode=ss_mode,
                 log=self.log,
                 open_page_on_fallback=True,
+                rdp_channel=channel,
+                simpleremote_path=sr_path,
             )
 
         self._run_in_worker(f"执行流程步骤 ({step_id})", task)
@@ -1977,6 +2302,9 @@ class RDPWrapperManagerApp(tk.Tk):
             loopback = self.loopback_var.get().strip() or wf.DEFAULT_LOOPBACK_IP
             ss_mode = self._get_single_session_mode()
 
+            channel = self._get_selected_channel()
+            sr_path = self._get_simpleremote_path()
+
             def task_with_create() -> None:
                 created = wf.create_local_rdp_account(uname, pw, add_rdp, never_exp, self.log)
                 self.after(0, lambda n=created.name: self.target_account_var.set(n))
@@ -1990,6 +2318,8 @@ class RDPWrapperManagerApp(tk.Tk):
                     log=self.log,
                     include_launch_rdp=False,
                     open_page_on_fallback=True,
+                    rdp_channel=channel,
+                    simpleremote_path=sr_path,
                 )
 
             self._run_in_worker("一键执行未完成步骤（含新建多开账户）", task_with_create)
@@ -2001,6 +2331,8 @@ class RDPWrapperManagerApp(tk.Tk):
         acct = self._get_selected_account_name()
         loopback = self.loopback_var.get().strip() or wf.DEFAULT_LOOPBACK_IP
         ss_mode = self._get_single_session_mode()
+        channel = self._get_selected_channel()
+        sr_path = self._get_simpleremote_path()
 
         def task() -> None:
             final_snap = run_incomplete_workflow_steps(
@@ -2013,10 +2345,13 @@ class RDPWrapperManagerApp(tk.Tk):
                 log=self.log,
                 include_launch_rdp=False,
                 open_page_on_fallback=True,
+                rdp_channel=channel,
+                simpleremote_path=sr_path,
             )
             if all(s.completed for s in final_snap.steps[:6]) and not final_snap.steps[6].completed:
+                ch_name = "SimpleRemote" if channel == wf.RDP_CHANNEL_SIMPLEREMOTE else f"mstsc ({loopback})"
                 self.log(
-                    f"[流程] 前 6 步已全部完成！点击步骤 7「启动 {loopback} 连接」即可开始本地远程登录。"
+                    f"[流程] 前 6 步已全部完成！点击步骤 7 通过 {ch_name} 启动即可开始本地远程登录。"
                 )
 
         self._run_in_worker("一键执行未完成步骤（命令优先）", task)
@@ -2137,6 +2472,19 @@ def main() -> int:
     parser.add_argument("--rdpwrap-dir", type=Path, default=DEFAULT_RDPWRAP_DIR)
     parser.add_argument("--offset-finder-dir", type=Path, default=DEFAULT_OFFSET_FINDER_DIR)
     parser.add_argument("--termsrv", type=Path, default=DEFAULT_TERMSRV_PATH)
+    parser.add_argument(
+        "--simpleremote-path",
+        type=Path,
+        default=DEFAULT_SIMPLEREMOTE_PATH,
+        help="SimpleRemote.exe 路径（默认 %%USERPROFILE%%\\Desktop\\SimpleRemote.exe）",
+    )
+    parser.add_argument(
+        "--rdp-channel",
+        type=str,
+        choices=wf.VALID_RDP_CHANNELS,
+        default=wf.RDP_CHANNEL_MSTSC,
+        help="本地远程桌面启动渠道：mstsc（默认）或 simpleremote",
+    )
     parser.add_argument("--account", type=str, default=None, help="指定多开目标本地账户名（默认自动识别）")
     parser.add_argument("--loopback", type=str, default=wf.DEFAULT_LOOPBACK_IP, help="本地回环地址（默认 127.0.0.2，禁止 127.0.0.1）")
     parser.add_argument(
@@ -2145,6 +2493,44 @@ def main() -> int:
         choices=(0, 1),
         default=1,
         help="写入组策略时的 fSingleSessionPerUser 值：1=已启用(教程推荐)，0=已禁用(允许同账号多会话)",
+    )
+    parser.add_argument(
+        "--launch-simpleremote",
+        action="store_true",
+        help="直接通过 SimpleRemote 渠道启动本地远程桌面客户端",
+    )
+    parser.add_argument(
+        "--deps-check",
+        action="store_true",
+        help="无界面检测全部外部依赖就绪状态（退出码：0=必选已就绪，2=存在必选缺失）",
+    )
+    parser.add_argument(
+        "--download-deps",
+        action="store_true",
+        help="无界面一键下载缺失的外部依赖（默认跳过已就绪项）",
+    )
+    parser.add_argument(
+        "--dep",
+        type=str,
+        choices=("all",) + deps.DEPENDENCY_ORDER,
+        default="all",
+        help="配合 --download-deps 指定要下载的依赖项（默认 all）",
+    )
+    parser.add_argument(
+        "--required-only",
+        action="store_true",
+        help="配合 --download-deps --dep all 使用：仅下载必选依赖（跳过可选依赖）",
+    )
+    parser.add_argument(
+        "--force-download",
+        action="store_true",
+        help="配合 --download-deps 使用：强制重新下载并覆盖已就绪的依赖",
+    )
+    parser.add_argument(
+        "--mirror-prefix",
+        type=str,
+        default="",
+        help="可选 HTTPS GitHub 下载镜像前缀（留空直连 GitHub 官方源）",
     )
     parser.add_argument(
         "--check-only",
@@ -2169,7 +2555,7 @@ def main() -> int:
     parser.add_argument(
         "--launch-rdp",
         action="store_true",
-        help="配合 --workflow-run 使用：前置步骤全部完成后自动拉起本地远程桌面连接",
+        help="配合 --workflow-run 使用：前置步骤全部完成后按 --rdp-channel 自动拉起本地远程桌面连接",
     )
     parser.add_argument(
         "--no-elevate",
@@ -2178,12 +2564,56 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    if args.deps_check:
+        statuses = deps.check_all_dependencies(args.rdpwrap_dir, args.offset_finder_dir, args.simpleremote_path)
+        print(deps.format_dependency_report(statuses))
+        return 0 if all(s.ready for s in statuses if s.required) else 2
+
+    if args.download_deps:
+        log = lambda m: print(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] {m}", flush=True)
+        if args.dep == "all":
+            deps.download_missing_dependencies(
+                rdpwrap_dir=args.rdpwrap_dir,
+                offset_finder_dir=args.offset_finder_dir,
+                simpleremote_path=args.simpleremote_path,
+                include_optional=(not args.required_only),
+                force=args.force_download,
+                mirror_prefix=args.mirror_prefix,
+                log=log,
+            )
+        else:
+            deps.download_dependency(
+                dep_id=args.dep,
+                rdpwrap_dir=args.rdpwrap_dir,
+                offset_finder_dir=args.offset_finder_dir,
+                simpleremote_path=args.simpleremote_path,
+                force=args.force_download,
+                mirror_prefix=args.mirror_prefix,
+                log=log,
+            )
+        statuses = deps.check_all_dependencies(args.rdpwrap_dir, args.offset_finder_dir, args.simpleremote_path)
+        print("")
+        print(deps.format_dependency_report(statuses))
+        return 0
+
+    if args.launch_simpleremote:
+        log = lambda m: print(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] {m}", flush=True)
+        wf.launch_simpleremote(
+            simpleremote_path=args.simpleremote_path,
+            loopback_target=args.loopback,
+            username=args.account,
+            log=log,
+        )
+        return 0
+
     if args.workflow_check:
         env = collect_snapshot(args.rdpwrap_dir, args.offset_finder_dir, args.termsrv)
         wf_snap = wf.collect_workflow_snapshot(
             env=env,
             target_account=args.account,
             loopback_target=args.loopback,
+            rdp_channel=args.rdp_channel,
+            simpleremote_path=args.simpleremote_path,
         )
         print(format_workflow_report(wf_snap))
         return 0 if all(st.completed for st in wf_snap.steps[:6]) else 2
@@ -2206,6 +2636,8 @@ def main() -> int:
             log=log,
             include_launch_rdp=args.launch_rdp,
             open_page_on_fallback=False,
+            rdp_channel=args.rdp_channel,
+            simpleremote_path=args.simpleremote_path,
         )
         print("")
         print(format_workflow_report(final_snap))
@@ -2259,6 +2691,8 @@ def main() -> int:
         initial_account=args.account,
         initial_loopback=args.loopback,
         single_session_mode=args.single_session_mode,
+        rdp_channel=args.rdp_channel,
+        simpleremote_path=args.simpleremote_path,
     )
     app.mainloop()
     return 0
