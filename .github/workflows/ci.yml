@@ -30,57 +30,18 @@ jobs:
 
       - name: Syntax check (py_compile)
         shell: pwsh
-        run: python -m py_compile rdp_wrapper_manager.py
+        run: python -m py_compile rdp_wrapper_manager.py multi_rdp_workflow.py tests/test_rdpfix.py
 
-      - name: Unit tests for INI parser & patch logic
+      - name: Run unit test suite
+        shell: pwsh
+        run: python -m unittest discover -s tests -v
+
+      - name: Smoke test Win32 workflow check
         shell: pwsh
         run: |
-          python -c "
-          import tempfile
-          from pathlib import Path
-          import rdp_wrapper_manager as m
-
-          sample_block = '''[10.0.26100.10248]
-          SingleUserPatch.x64=1
-          SingleUserOffset.x64=AC92B
-          SingleUserCode.x64=mov_eax_1_nop_2
-          DefPolicyPatch.x64=1
-          DefPolicyOffset.x64=A9ACD
-          DefPolicyCode.x64=CDefPolicy_Query_r9d_rdi_jmp
-          LocalOnlyPatch.x64=1
-          LocalOnlyOffset.x64=9FDB1
-          LocalOnlyCode.x64=jmpshort
-          SLInitHook.x64=1
-          SLInitOffset.x64=C0AE8
-          SLInitFunc.x64=New_CSLQuery_Initialize
-
-          [10.0.26100.10248-SLInit]
-          bServerSku.x64=135354
-          bRemoteConnAllowed.x64=13536C
-          bFUSEnabled.x64=13537C
-          bAppServerAllowed.x64=135360
-          bMultimonAllowed.x64=135370
-          lMaxUserSessions.x64=135358
-          ulMaxDebugSessions.x64=135378
-          bInitialized.x64=135350
-          '''
-
-          with tempfile.TemporaryDirectory() as td:
-              ini = Path(td) / 'rdpwrap.ini'
-              ini.write_text('[Main]\r\nUpdated=2025-01-01\r\n\r\n[PatchCodes]\r\njmpshort=EB\r\n', encoding='utf-8')
-              r1 = m.check_ini_support(ini, '10.0.26100.10248')
-              assert not r1.supported
-
-              orig = ini.read_text(encoding='utf-8')
-              patched, added = m.ensure_patch_codes_in_ini(orig, ['mov_eax_1_nop_2', 'CDefPolicy_Query_r9d_rdi_jmp', 'jmpshort'])
-              assert set(added) == {'mov_eax_1_nop_2', 'CDefPolicy_Query_r9d_rdi_jmp'}
-              body = patched.replace('\r\n', '\n').rstrip('\n')
-              final = (body + '\n\n' + sample_block.strip() + '\n\n').replace('\n', '\r\n')
-              ini.write_bytes(final.encode('utf-8'))
-
-              r2 = m.check_ini_support(ini, '10.0.26100.10248')
-              assert r2.supported, r2
-              assert ini.read_bytes().endswith(b'\r\n\r\n')
-
-          print('ALL CI CHECKS PASSED')
-          "
+          python rdp_wrapper_manager.py --workflow-check
+          if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 2) {
+            Write-Error ("Unexpected exit code from --workflow-check: " + $LASTEXITCODE)
+            exit $LASTEXITCODE
+          }
+          Write-Host ("OK: --workflow-check exited cleanly with code " + $LASTEXITCODE)
